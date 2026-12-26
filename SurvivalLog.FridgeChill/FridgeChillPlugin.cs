@@ -32,7 +32,7 @@ public sealed class FridgeChillPlugin : BasePlugin
 {
     public const string Guid = "com.local.survivallog.fridgechill";
     public const string Name = "FridgeChill";
-    public const string Version = "1.7.1";
+    public const string Version = "1.7.2";
 
     internal static ManualLogSource Log;
 
@@ -192,6 +192,8 @@ internal sealed class ChillTicker : MonoBehaviour
 ///   coldRate >= 1 或 talentRatio <= 0 → 原样返回 coldRate（不经过下限）；
 ///   否则 → max(coldRate × (1 − talentRatio), 0.1)。   // 0.1=MinColdRate，乘完天赋后才封底
 /// 后果：本 mod 表值 0.1 已坐在下限上，任何天赋比率都被钳回 0.1（天赋零收益、显示恒 ×10）。
+/// 2026-12-24 起：封底结果再经 ModRuleScales.ScaleColdRate——规则倍率 FridgeKeep==1 时原样返回，否则 min(1, 值/FridgeKeep)；
+/// 封底仍是本函数内的 0.1，补丁点不变。
 ///
 /// 实现演变：第一版用 Harmony Postfix 挂钩，实测在物品密集界面（调用方地图含
 /// ItemManager.OnSyncItem / ExecuteSwap / ComputeItemTimeScale / ReduxUI 三个显示函数等 12 处）
@@ -208,15 +210,16 @@ internal sealed class ChillTicker : MonoBehaviour
 /// </summary>
 internal static class TalentCapBytePatch
 {
-    // subss xmm3,xmm1 / maxss xmm2,xmm3 / mulss xmm2,xmm0 / movss xmm0,[rel32] / maxss xmm0,xmm2 / ret
+    // 2026-12-24 游戏更新重编本函数（12-25 基线 gamekb 2026-12-25_27649819：封底 movss 在 ApplyFridgeColdEnhance +0x58，
+    // 旧槽读值 0.1，签名全段唯一命中）：
+    // subss xmm0,xmm7 / maxss xmm1,xmm0 / mulss xmm1,xmm6 / movss xmm6,[rel32] / maxss xmm6,xmm1
     private static readonly byte[] Sig =
     {
-        0xF3,0x0F,0x5C,0xD9,
-        0xF3,0x0F,0x5F,0xD3,
-        0xF3,0x0F,0x59,0xD0,
-        0xF3,0x0F,0x10,0x05, 0,0,0,0,   // rel32 通配
-        0xF3,0x0F,0x5F,0xC2,
-        0xC3
+        0xF3,0x0F,0x5C,0xC7,
+        0xF3,0x0F,0x5F,0xC8,
+        0xF3,0x0F,0x59,0xCE,
+        0xF3,0x0F,0x10,0x35, 0,0,0,0,   // rel32 通配
+        0xF3,0x0F,0x5F,0xF1
     };
     private const int Rel32Off = 16;
 
@@ -300,19 +303,27 @@ internal static class TalentCapBytePatch
             // 只读写剥执行权，实测禁用本插件即恢复）。保持 RWX 不恢复：UpdateFloor 还要重写。
             VirtualProtect(_scratch, (UIntPtr)8, 0x40, out _); // PAGE_EXECUTE_READWRITE
 
-            // ⑤ 改写目标指令 rel32 → scratch
-            VirtualProtect(insn, (UIntPtr)8, 0x40, out var oldProt); // PAGE_EXECUTE_READWRITE
-            int newRel = (int)((long)_scratch - ((long)insn + Rel32Off + 4));
-            Marshal.WriteInt32(insn, Rel32Off, newRel);
-            VirtualProtect(insn, (UIntPtr)8, oldProt, out _);
-
-            // ⑥ 回读自证
-            int rb = Marshal.ReadInt32(insn, Rel32Off);
+            // ⑤ 先落 scratch 值再改写目标指令 rel32 → scratch（仅保护实际写入的 4 字节，防 insn 跨 4KB 页边界）
             _floor = ComputeFloor(maxTotal, keepMult);
             WriteF32(_scratch, _floor);
-            float rbF = ReadF32(_scratch);
+            var relAddr = (IntPtr)((long)insn + Rel32Off);
+            if (!VirtualProtect(relAddr, (UIntPtr)4, 0x40, out var oldProt)) // PAGE_EXECUTE_READWRITE
+            { log.LogError("[FridgeChill] 天赋上限补丁：修改指令页权限失败，功能关闭"); _scratch = IntPtr.Zero; return; }
+            int newRel = (int)((long)_scratch - ((long)relAddr + 4));
+            Marshal.WriteInt32(relAddr, newRel);
+
+            // ⑥ 回读自证（先校验再恢复页权限，回滚路径同样在可写窗口内）
+            int rb = Marshal.ReadInt32(relAddr);
             if (rb != newRel)
-            { log.LogError($"[FridgeChill] 天赋上限补丁：回读不一致（rel32={rb:X8}），已还原，功能关闭"); Marshal.WriteInt32(insn, Rel32Off, rel32); _scratch = IntPtr.Zero; return; }
+            {
+                Marshal.WriteInt32(relAddr, rel32);
+                VirtualProtect(relAddr, (UIntPtr)4, oldProt, out _);
+                log.LogError($"[FridgeChill] 天赋上限补丁：回读不一致（rel32={rb:X8}），已还原，功能关闭");
+                _scratch = IntPtr.Zero;
+                return;
+            }
+            VirtualProtect(relAddr, (UIntPtr)4, oldProt, out _);
+            float rbF = ReadF32(_scratch);
 
             log.LogInfo($"[FridgeChill] 天赋上限字节补丁生效：指令 @0x{(long)insn - (long)baseAddr:X}，" +
                         $"scratch @0x{(long)_scratch - (long)baseAddr:X}={rbF:0.####}（总封顶 ×{1f / rbF:0.##}，原生 ×10；" +
