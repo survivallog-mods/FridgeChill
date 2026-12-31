@@ -1,0 +1,17 @@
+{
+  "contractSpec": 1,
+  "verifiedGamekb": "2026-12-30_27783103",
+  "nativeSigs": [
+    {
+      "name": "TalentCapBytePatch",
+      "sigHex": "F30F5CC7F30F5FC8F30F59CEF30F1035????????F30F5FF1",
+      "rel32ByteOff": 16,
+      "expectOldSlot": 0.1,
+      "expectHits": 1
+    }
+  ],
+  "chains": [
+    "FridgeChillPlugin.Load -> TalentCapBytePatch.Install -> GameAssembly.dll il2cpp FoodPreservationRules.ApplyFridgeColdEnhance (MinColdRate 0.1 rel32 重定向)",
+    "ChillTicker.Update -> ModShared BagTable.RewriteFridgeChill(DefaultBagIds=[1004,115000,115001,115005,3002], KeepMult) -> Config_Furniture.ColdRate"
+  ]
+}
